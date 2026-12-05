@@ -21,6 +21,7 @@ Routes:
   /redirect    302 to an absolute URL on the same domain, or on ?to=site|api|cdn
   /cache       cacheable response
   /set-cookie  response with Set-Cookie (must not be cached)
+  /secure-cookie  Set-Cookie with Domain, Secure and SameSite=None (must be made usable over the http mirror)
   /big-header  response with a ~32 KB header
 """
 
@@ -126,6 +127,11 @@ class Handler(BaseHTTPRequestHandler):
             headers["Content-Type"] = "text/plain"
             headers["Set-Cookie"] = f"session={count}; Path=/"
             body = f"count={count}\n".encode()
+        elif path == "/secure-cookie":
+            # what real https sites send: bound to their domain, https-only, cross-site
+            headers["Content-Type"] = "text/plain"
+            headers["Set-Cookie"] = "sid=1; Domain=.site.test; Path=/; Secure; HttpOnly; SameSite=None"
+            body = b"ok\n"
         elif path == "/big-header":
             headers["Content-Type"] = "text/plain"
             headers["X-Big"] = "b" * 32 * 1024

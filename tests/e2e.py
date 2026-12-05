@@ -385,8 +385,26 @@ def check_set_cookie_not_cached(m: Mirror) -> str:
         r = m.get(80, path)
         expect(r.status == 200, f"HTTP {r.status}")
         expect(r.headers["X-Origin-Count"] == n, f"request {n} answered from cache: {dict(r.headers)}")
-        expect(r.headers["Set-Cookie"] == f"session={n}; Path=/", f"Set-Cookie {r.headers['Set-Cookie']!r}")
+        # SameSite=Lax is added by the mirror (see check_cookie_rewrite)
+        expect(r.headers["Set-Cookie"] == f"session={n}; Path=/; SameSite=Lax", f"Set-Cookie {r.headers['Set-Cookie']!r}")
     return "both requests reached the origin"
+
+
+def check_cookie_rewrite(m: Mirror) -> str:
+    """Origin cookies (Domain=real host, Secure, SameSite=None) must be storable by a browser on the http mirror."""
+    r = m.get(80, f"/secure-cookie?{uuid.uuid4().hex}")
+    expect(r.status == 200, f"HTTP {r.status}")
+    raw = r.headers["Set-Cookie"] or ""
+    attrs = {}
+    for part in raw.split(";")[1:]:
+        k, _, v = part.strip().partition("=")
+        attrs[k.lower()] = v
+    expect(raw.split(";")[0] == "sid=1", f"cookie value changed: {raw!r}")
+    expect(attrs.get("domain") == m.host, f"Domain not rewritten to the mirror host: {raw!r}")
+    expect("secure" not in attrs, f"Secure flag kept: {raw!r}")
+    expect(attrs.get("samesite", "").lower() == "lax", f"SameSite not Lax: {raw!r}")
+    expect("httponly" in attrs and attrs.get("path") == "/", f"other attributes lost: {raw!r}")
+    return f"Set-Cookie: {raw}"
 
 
 def check_big_header(m: Mirror) -> str:
@@ -498,6 +516,7 @@ def scenario_mirror(workdir: Path, artifacts: Path, timeout: int, keep: bool) ->
             ("cache", check_cache, (m,)),
             ("cache separate per domain", check_cache_per_domain, (m,)),
             ("Set-Cookie not cached", check_set_cookie_not_cached, (m,)),
+            ("cookies usable over http", check_cookie_rewrite, (m,)),
             ("large response headers", check_big_header, (m,)),
             ("browser", check_browser, (m, artifacts)),
         ]
