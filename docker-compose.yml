@@ -47,153 +47,733 @@ services:
         
         exec yggdrasil -useconffile /etc/yggdrasil/yggdrasil.conf
 
+
   proxy:
     image: nginx:1.31.10-alpine
     network_mode: "service:yggdrasil"
     environment:
       - TARGET_DOMAIN=${TARGET_DOMAIN:?TARGET_DOMAIN is required}
       - ADDITIONAL_DOMAINS=${ADDITIONAL_DOMAINS:-}
-    command: |
-      sh -c '
-      CACHE_CONF=/etc/nginx/conf.d/00-cache.conf
-      cat <<EOF > $$CACHE_CONF
-      proxy_cache_path /var/cache/nginx levels=1:2 keys_zone=proxy_cache:10m max_size=100m inactive=60m use_temp_path=off;
-      EOF
+      - DYNAMIC_PORTS_START=${DYNAMIC_PORTS_START:-10000}
+      - DYNAMIC_PORTS_END=${DYNAMIC_PORTS_END:-11023}
+      - DYNAMIC_PORT_TTL=${DYNAMIC_PORT_TTL:-2592000}
+    volumes:
+      # ports assigned to the hosts matched by regex entries of ADDITIONAL_DOMAINS (see mirror.js below)
+      - proxy-state:/var/lib/mirror
+    command:
+      - sh
+      - -c
+      - |
+        # regex entries of ADDITIONAL_DOMAINS must not be expanded as file name patterns
+        set -f
 
-      CONF=/etc/nginx/conf.d/default.conf
-      echo "" > $$CONF
-      
-      PORT=80
-      rm -f /tmp/domain_map
-      
-      # Validate and normalize TARGET_DOMAIN
-      if [ "$${TARGET_DOMAIN#http://}" != "$$TARGET_DOMAIN" ]; then
-          TARGET_SCHEME="http"
-          TARGET_HOST="$${TARGET_DOMAIN#http://}"
-      elif [ "$${TARGET_DOMAIN#https://}" != "$$TARGET_DOMAIN" ]; then
-          TARGET_SCHEME="https"
-          TARGET_HOST="$${TARGET_DOMAIN#https://}"
-      else
-          echo "Error: TARGET_DOMAIN '$$TARGET_DOMAIN' is missing http:// or https:// scheme prefix." >&2
-          exit 1
-      fi
+        CACHE_CONF=/etc/nginx/conf.d/00-cache.conf
+        cat <<EOF > $$CACHE_CONF
+        proxy_cache_path /var/cache/nginx levels=1:2 keys_zone=proxy_cache:10m max_size=100m inactive=60m use_temp_path=off;
+        EOF
 
-      case "$$TARGET_HOST" in
-          *:*) TARGET_UP_HOST="$${TARGET_HOST%%:*}"; TARGET_UP_PORT="$${TARGET_HOST##*:}" ;;
-          *) TARGET_UP_HOST="$$TARGET_HOST"; TARGET_UP_PORT=$$( [ "$$TARGET_SCHEME" = "http" ] && echo 80 || echo 443 ) ;;
-      esac
-      echo "$$TARGET_SCHEME $$TARGET_UP_HOST $$TARGET_UP_PORT $$PORT" >> /tmp/domain_map
-      PORT=$$((PORT+1))
+        CONF=/etc/nginx/conf.d/default.conf
+        MIRROR_CONF=/etc/nginx/conf.d/01-mirror.conf
+        MIRROR_JS=/etc/nginx/mirror.js
+        echo "" > $$CONF
+        rm -f $$MIRROR_CONF
+        : > /tmp/domain_map
+        : > /tmp/regex_map
 
-      # Process ADDITIONAL_DOMAINS
-      for input_d in $$ADDITIONAL_DOMAINS; do
-          if [ "$${input_d#http://}" != "$$input_d" ]; then
-              UP_SCHEME="http"
-              d="$${input_d#http://}"
-          elif [ "$${input_d#https://}" != "$$input_d" ]; then
-              UP_SCHEME="https"
-              d="$${input_d#https://}"
-          else
-              echo "Error: Domain '$$input_d' in ADDITIONAL_DOMAINS is missing http:// or https:// scheme prefix." >&2
-              exit 1
-          fi
-          
-          case "$$d" in
-              *:*) UP_HOST="$${d%%:*}"; UP_PORT="$${d##*:}" ;;
-              *) UP_HOST="$$d"; UP_PORT=$$( [ "$$UP_SCHEME" = "http" ] && echo 80 || echo 443 ) ;;
-          esac
-          echo "$$UP_SCHEME $$UP_HOST $$UP_PORT $$PORT" >> /tmp/domain_map
-          PORT=$$((PORT+1))
-      done
-      
-      # Generate Nginx configuration for each domain
-      while read UP_SCHEME DOMAIN UP_PORT D_PORT; do
-          cat <<EOF >> $$CONF
-      server {
-          listen [::]:$$D_PORT $$( [ "$$D_PORT" = "80" ] && echo "default_server" );
-          server_name _;
-          
-          location / {
-              proxy_pass $$UP_SCHEME://$$DOMAIN:$$UP_PORT;
-              proxy_set_header Host $$DOMAIN;
-              proxy_ssl_server_name on;
+        is_port() {
+            case "$$1" in ''|*[!0-9]*) return 1 ;; esac
+            [ $${#1} -le 5 ] && [ "$$1" -ge 1 ] && [ "$$1" -le 65535 ]
+        }
 
-              # the mirror is served over plain http on its own host, so origin cookies must not be bound to the
-              # real domain (Domain=) or require https (Secure) - browsers would silently drop them and logins
-              # would not stick. SameSite=None is only accepted together with Secure, so turn it into Lax
-              proxy_cookie_domain ~.+ \$$host;
-              proxy_cookie_flags ~ nosecure samesite=lax;
-              proxy_set_header X-Real-IP \$$remote_addr;
-              proxy_set_header X-Forwarded-For \$$proxy_add_x_forwarded_for;
-              proxy_set_header X-Forwarded-Proto \$$scheme;
-              proxy_set_header Accept-Encoding "";
+        # 0080 -> 80 (leading zeros would make shell arithmetic octal and JSON invalid)
+        decimal() {
+            v="$${1#"$${1%%[!0]*}"}"
+            echo "$${v:-0}"
+        }
 
-              # some upstreams (e.g. Supabase/Kong) send response headers larger than the default nginx buffers, causing "upstream sent too big header"
-              proxy_buffer_size 128k;
-              proxy_buffers 4 256k;
-              proxy_busy_buffers_size 256k;
+        json_escape() {
+            printf '%s' "$$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+        }
 
-              proxy_cache proxy_cache;
-              # include the request cookie in the key so different users/sessions do not share cached responses;
-              # every mirrored domain is the same \$$host on its own port, so the port keeps their entries apart
-              proxy_cache_key \$$scheme\$$host\$$server_port\$$request_uri\$$http_cookie;
-              proxy_cache_valid 200 301 302 10m;
-              proxy_cache_valid 404 1m;
-              proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
-              proxy_cache_background_update on;
-              proxy_cache_lock on;
-              # a response that sets a cookie is a one-off auth event, not something to replay from cache
-              proxy_no_cache \$$sent_http_set_cookie;
-              add_header X-Cache-Status \$$upstream_cache_status;
+        PORT=80
 
-              sub_filter_once off;
-              # * matches any MIME type, so direct links get rewritten regardless of response content type
-              sub_filter_types *;
-      EOF
-      
-          # Generate sub_filter (bodies) and proxy_redirect (Location/Refresh headers) rules for each domain mapping,
-          # so links and redirects to any mirrored domain point back to the mirror
-          while read SUB_UP_SCHEME SUB_DOMAIN SUB_UP_PORT SUB_PORT; do
-              if [ "$$SUB_PORT" = "80" ]; then
-                  REPLACE="http://\$$host"
-              else
-                  REPLACE="http://\$$host:$$SUB_PORT"
-              fi
-              # Also rewrite the alternative scheme just in case the backend returns it
-              ALT_SCHEME=$$( [ "$$SUB_UP_SCHEME" = "https" ] && echo "http" || echo "https" )
-              PORT_MATCH=$$( [ "$$SUB_UP_SCHEME" = "https" ] && echo 443 || echo 80 )
+        # Validate and normalize TARGET_DOMAIN
+        if [ "$${TARGET_DOMAIN#http://}" != "$$TARGET_DOMAIN" ]; then
+            TARGET_SCHEME="http"
+            TARGET_HOST="$${TARGET_DOMAIN#http://}"
+        elif [ "$${TARGET_DOMAIN#https://}" != "$$TARGET_DOMAIN" ]; then
+            TARGET_SCHEME="https"
+            TARGET_HOST="$${TARGET_DOMAIN#https://}"
+        else
+            echo "Error: TARGET_DOMAIN '$$TARGET_DOMAIN' is missing http:// or https:// scheme prefix." >&2
+            exit 1
+        fi
 
-              # URLs with an explicit non-default port go first: the scheme://host rule below would otherwise
-              # match them and leave the port behind (http://mirror:81:8443/...)
-              if [ "$$SUB_UP_PORT" != "$$PORT_MATCH" ]; then
-                  for S in $$SUB_UP_SCHEME $$ALT_SCHEME; do
-                      echo "        sub_filter \"$$S://$$SUB_DOMAIN:$$SUB_UP_PORT\" \"$$REPLACE\";" >> $$CONF
-                      echo "        proxy_redirect $$S://$$SUB_DOMAIN:$$SUB_UP_PORT/ $$REPLACE/;" >> $$CONF
-                  done
-              fi
-              for S in $$SUB_UP_SCHEME $$ALT_SCHEME; do
-                  echo "        sub_filter \"$$S://$$SUB_DOMAIN\" \"$$REPLACE\";" >> $$CONF
-                  echo "        proxy_redirect $$S://$$SUB_DOMAIN/ $$REPLACE/;" >> $$CONF
-              done
+        case "$$TARGET_HOST" in
+            *:*) TARGET_UP_HOST="$${TARGET_HOST%%:*}"; TARGET_UP_PORT="$${TARGET_HOST##*:}" ;;
+            *) TARGET_UP_HOST="$$TARGET_HOST"; TARGET_UP_PORT=$$( [ "$$TARGET_SCHEME" = "http" ] && echo 80 || echo 443 ) ;;
+        esac
+        echo "$$TARGET_SCHEME $$TARGET_UP_HOST $$TARGET_UP_PORT $$PORT" >> /tmp/domain_map
+        PORT=$$((PORT+1))
 
-              # Bare "host" / "host:port" values (e.g. API JSON fields with no URL scheme) leak the real address too.
-              # Match the longer host:port form first so it does not get clobbered by the bare-host rule below.
-              if [ "$$SUB_UP_PORT" != "$$PORT_MATCH" ]; then
-                  echo "        sub_filter \"$$SUB_DOMAIN:$$SUB_UP_PORT\" \"\$$host:$$SUB_PORT\";" >> $$CONF
-              fi
-              echo "        sub_filter \"$$SUB_DOMAIN\" \"\$$host:$$SUB_PORT\";" >> $$CONF
-          done < /tmp/domain_map
-      
-          cat <<EOF >> $$CONF
-          }
-      }
-      EOF
-      done < /tmp/domain_map
-      
-      echo "=== Generated Nginx Config ==="
-      cat $$CONF
-      
-      exec nginx -g "daemon off;"'
+        # Process ADDITIONAL_DOMAINS: exact domains get fixed ports (81, 82, ...), regex entries
+        # (scheme://~regex) are matched against the hosts found in responses (see mirror.js)
+        for input_d in $$ADDITIONAL_DOMAINS; do
+            if [ "$${input_d#http://}" != "$$input_d" ]; then
+                UP_SCHEME="http"
+                d="$${input_d#http://}"
+            elif [ "$${input_d#https://}" != "$$input_d" ]; then
+                UP_SCHEME="https"
+                d="$${input_d#https://}"
+            else
+                echo "Error: Domain '$$input_d' in ADDITIONAL_DOMAINS is missing http:// or https:// scheme prefix." >&2
+                exit 1
+            fi
+
+            case "$$d" in
+                "~"*)
+                    REGEX="$${d#?}"
+                    if [ -z "$$REGEX" ]; then
+                        echo "Error: Domain '$$input_d' in ADDITIONAL_DOMAINS has an empty regex." >&2
+                        exit 1
+                    fi
+                    printf '%s %s\n' "$$UP_SCHEME" "$$REGEX" >> /tmp/regex_map
+                    continue
+                    ;;
+            esac
+
+            case "$$d" in
+                *:*) UP_HOST="$${d%%:*}"; UP_PORT="$${d##*:}" ;;
+                *) UP_HOST="$$d"; UP_PORT=$$( [ "$$UP_SCHEME" = "http" ] && echo 80 || echo 443 ) ;;
+            esac
+            echo "$$UP_SCHEME $$UP_HOST $$UP_PORT $$PORT" >> /tmp/domain_map
+            PORT=$$((PORT+1))
+        done
+        LAST_FIXED_PORT=$$((PORT-1))
+
+        # Validate the dynamic port pool
+        DYN_START="$${DYNAMIC_PORTS_START:-10000}"
+        DYN_END="$${DYNAMIC_PORTS_END:-11023}"
+        DYN_TTL="$${DYNAMIC_PORT_TTL:-2592000}"
+        if ! is_port "$$DYN_START"; then
+            echo "Error: DYNAMIC_PORTS_START '$$DYN_START' is not a port number." >&2
+            exit 1
+        fi
+        if ! is_port "$$DYN_END"; then
+            echo "Error: DYNAMIC_PORTS_END '$$DYN_END' is not a port number." >&2
+            exit 1
+        fi
+        DYN_START=$$(decimal "$$DYN_START")
+        DYN_END=$$(decimal "$$DYN_END")
+        if [ "$$DYN_START" -gt "$$DYN_END" ]; then
+            echo "Error: DYNAMIC_PORTS_START ($$DYN_START) is greater than DYNAMIC_PORTS_END ($$DYN_END)." >&2
+            exit 1
+        fi
+        if [ "$$DYN_START" -le "$$LAST_FIXED_PORT" ] && [ "$$DYN_END" -ge 80 ]; then
+            FIXED_PORTS=$$( [ "$$LAST_FIXED_PORT" -gt 80 ] && echo "80-$$LAST_FIXED_PORT" || echo 80 )
+            echo "Error: The dynamic port pool $$DYN_START-$$DYN_END overlaps the fixed ports $$FIXED_PORTS." >&2
+            exit 1
+        fi
+        case "$$DYN_TTL" in
+            ''|*[!0-9]*) DYN_TTL_OK=0 ;;
+            *) DYN_TTL=$$(decimal "$$DYN_TTL"); [ $${#DYN_TTL} -le 12 ] && [ "$$DYN_TTL" -gt 0 ] && DYN_TTL_OK=1 || DYN_TTL_OK=0 ;;
+        esac
+        if [ "$$DYN_TTL_OK" != 1 ]; then
+            echo "Error: DYNAMIC_PORT_TTL '$$DYNAMIC_PORT_TTL' is not a positive number of seconds." >&2
+            exit 1
+        fi
+
+        # With regex entries, links are rewritten by mirror.js (njs) instead of sub_filter
+        DYNAMIC=$$( [ -s /tmp/regex_map ] && echo 1 || echo 0 )
+
+        # Proxying, cookies and caching, the same for every server
+        proxy_common() {
+            cat <<EOF >> $$CONF
+                # the mirror is served over plain http on its own host, so origin cookies must not be bound to the
+                # real domain (Domain=) or require https (Secure) - browsers would silently drop them and logins
+                # would not stick. SameSite=None is only accepted together with Secure, so turn it into Lax
+                proxy_cookie_domain ~.+ \$$host;
+                proxy_cookie_flags ~ nosecure samesite=lax;
+                proxy_set_header X-Real-IP \$$remote_addr;
+                proxy_set_header X-Forwarded-For \$$proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto \$$scheme;
+                proxy_set_header Accept-Encoding "";
+
+                # some upstreams (e.g. Supabase/Kong) send response headers larger than the default nginx buffers, causing "upstream sent too big header"
+                proxy_buffer_size 128k;
+                proxy_buffers 4 256k;
+                proxy_busy_buffers_size 256k;
+
+                proxy_cache proxy_cache;
+                # include the request cookie in the key so different users/sessions do not share cached responses;
+                # every mirrored domain is the same \$$host on its own port, so the port keeps their entries apart
+                # (and, on the dynamic pool, the upstream the port is assigned to at the moment)
+                proxy_cache_key \$$scheme\$$host\$$server_port$$1\$$request_uri\$$http_cookie;
+                proxy_cache_valid 200 301 302 10m;
+                proxy_cache_valid 404 1m;
+                proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
+                proxy_cache_background_update on;
+                proxy_cache_lock on;
+                # a response that sets a cookie is a one-off auth event, not something to replay from cache
+                proxy_no_cache \$$sent_http_set_cookie;
+                add_header X-Cache-Status \$$upstream_cache_status;
+
+        EOF
+        }
+
+        js_filters() {
+            cat <<EOF >> $$CONF
+                # links (bodies, Location/Refresh headers) to every mirrored domain, exact or matched by a regex entry
+                js_header_filter mirror.headers;
+                js_body_filter mirror.body buffer_type=buffer;
+        EOF
+        }
+
+        # Generate Nginx configuration for each domain with a fixed port
+        while read UP_SCHEME DOMAIN UP_PORT D_PORT; do
+            cat <<EOF >> $$CONF
+        server {
+            listen [::]:$$D_PORT $$( [ "$$D_PORT" = "80" ] && echo "default_server" );
+            server_name _;
+
+            location / {
+                proxy_pass $$UP_SCHEME://$$DOMAIN:$$UP_PORT;
+                proxy_set_header Host $$DOMAIN;
+                proxy_ssl_server_name on;
+
+        EOF
+            proxy_common ""
+
+            if [ "$$DYNAMIC" = 1 ]; then
+                js_filters
+            else
+                cat <<EOF >> $$CONF
+                sub_filter_once off;
+                # * matches any MIME type, so direct links get rewritten regardless of response content type
+                sub_filter_types *;
+        EOF
+            fi
+
+            # Generate sub_filter (bodies) and proxy_redirect (Location/Refresh headers) rules for each domain mapping,
+            # so links and redirects to any mirrored domain point back to the mirror
+            while read SUB_UP_SCHEME SUB_DOMAIN SUB_UP_PORT SUB_PORT; do
+                if [ "$$SUB_PORT" = "80" ]; then
+                    REPLACE="http://\$$host"
+                else
+                    REPLACE="http://\$$host:$$SUB_PORT"
+                fi
+                # Also rewrite the alternative scheme just in case the backend returns it
+                ALT_SCHEME=$$( [ "$$SUB_UP_SCHEME" = "https" ] && echo "http" || echo "https" )
+                PORT_MATCH=$$( [ "$$SUB_UP_SCHEME" = "https" ] && echo 443 || echo 80 )
+
+                # URLs with an explicit non-default port go first: the scheme://host rule below would otherwise
+                # match them and leave the port behind (http://mirror:81:8443/...)
+                if [ "$$SUB_UP_PORT" != "$$PORT_MATCH" ]; then
+                    for S in $$SUB_UP_SCHEME $$ALT_SCHEME; do
+                        [ "$$DYNAMIC" = 1 ] || echo "        sub_filter \"$$S://$$SUB_DOMAIN:$$SUB_UP_PORT\" \"$$REPLACE\";" >> $$CONF
+                        echo "        proxy_redirect $$S://$$SUB_DOMAIN:$$SUB_UP_PORT/ $$REPLACE/;" >> $$CONF
+                    done
+                fi
+                for S in $$SUB_UP_SCHEME $$ALT_SCHEME; do
+                    [ "$$DYNAMIC" = 1 ] || echo "        sub_filter \"$$S://$$SUB_DOMAIN\" \"$$REPLACE\";" >> $$CONF
+                    echo "        proxy_redirect $$S://$$SUB_DOMAIN/ $$REPLACE/;" >> $$CONF
+                done
+
+                if [ "$$DYNAMIC" != 1 ]; then
+                    # Bare "host" / "host:port" values (e.g. API JSON fields with no URL scheme) leak the real address too.
+                    # Match the longer host:port form first so it does not get clobbered by the bare-host rule below.
+                    if [ "$$SUB_UP_PORT" != "$$PORT_MATCH" ]; then
+                        echo "        sub_filter \"$$SUB_DOMAIN:$$SUB_UP_PORT\" \"\$$host:$$SUB_PORT\";" >> $$CONF
+                    fi
+                    echo "        sub_filter \"$$SUB_DOMAIN\" \"\$$host:$$SUB_PORT\";" >> $$CONF
+                fi
+            done < /tmp/domain_map
+
+            cat <<EOF >> $$CONF
+            }
+        }
+        EOF
+        done < /tmp/domain_map
+
+        if [ "$$DYNAMIC" = 1 ]; then
+            POOL_SIZE=$$((DYN_END - DYN_START + 1))
+            # every listening socket takes a worker connection and a file descriptor in each process
+            WORKER_CONNECTIONS=$$((POOL_SIZE + LAST_FIXED_PORT - 79 + 1024))
+            NOFILE=$$((WORKER_CONNECTIONS + 2048 + 256))
+            POOL_LISTEN=$$( [ "$$DYN_START" = "$$DYN_END" ] && echo "$$DYN_START" || echo "$$DYN_START-$$DYN_END" )
+
+            cat <<EOF >> $$CONF
+        # Hosts matched by regex entries of ADDITIONAL_DOMAINS: mirror.js assigns them ports of this pool
+        server {
+            listen [::]:$$POOL_LISTEN;
+            server_name _;
+
+            location / {
+                # no host assigned to this port, or released after DYNAMIC_PORT_TTL seconds without use
+                if (\$$dyn_upstream = "") {
+                    return 404;
+                }
+                proxy_pass \$$dyn_upstream;
+                proxy_set_header Host \$$dyn_host;
+                proxy_ssl_server_name on;
+                proxy_ssl_name \$$dyn_host;
+
+        EOF
+            proxy_common '$$dyn_upstream'
+            js_filters
+            cat <<EOF >> $$CONF
+            }
+        }
+        EOF
+
+            # upstreams of the pool are resolved at request time
+            RESOLVERS=""
+            while read -r KEY VALUE REST; do
+                if [ "$$KEY" = "nameserver" ]; then
+                    case "$$VALUE" in *:*) VALUE="[$$VALUE]" ;; esac
+                    RESOLVERS="$$RESOLVERS $$VALUE"
+                fi
+            done < /etc/resolv.conf
+            [ -n "$$RESOLVERS" ] || RESOLVERS=127.0.0.11
+
+            mkdir -p /var/lib/mirror
+            chown nginx:nginx /var/lib/mirror
+
+            cat <<EOF > $$MIRROR_CONF
+        js_import mirror from $$MIRROR_JS;
+        # host <-> port assignments of the dynamic pool, shared by the workers and kept across restarts
+        js_shared_dict_zone zone=mirror_ports:$$((POOL_SIZE + 1024))k type=string state=/var/lib/mirror/ports.json;
+        js_set \$$dyn_upstream mirror.upstream;
+        map \$$dyn_upstream \$$dyn_host {
+            ~^[a-z]+://(?<dyn_name>[^:/]+) \$$dyn_name;
+            default "";
+        }
+        resolver$$RESOLVERS valid=60s;
+        resolver_timeout 10s;
+        EOF
+
+            cat <<EOF > /etc/nginx/nginx.conf
+        load_module modules/ngx_http_js_module.so;
+
+        user nginx;
+        worker_processes 2;
+        worker_rlimit_nofile $$NOFILE;
+
+        error_log /var/log/nginx/error.log notice;
+        pid /run/nginx.pid;
+
+        events {
+            worker_connections $$WORKER_CONNECTIONS;
+        }
+
+        http {
+            include /etc/nginx/mime.types;
+            default_type application/octet-stream;
+            access_log /var/log/nginx/access.log;
+            sendfile on;
+            keepalive_timeout 65;
+            include /etc/nginx/conf.d/*.conf;
+        }
+        EOF
+
+            EXACT_JSON=""
+            while read -r S H UP MP; do
+                EXACT_JSON="$${EXACT_JSON:+$$EXACT_JSON, }{\"scheme\": \"$$S\", \"host\": \"$$(json_escape "$$H")\", \"port\": $$UP, \"mport\": $$MP}"
+            done < /tmp/domain_map
+            REGEX_JSON=""
+            while read -r S R; do
+                REGEX_JSON="$${REGEX_JSON:+$$REGEX_JSON, }{\"scheme\": \"$$S\", \"source\": \"$$(json_escape "$$R")\"}"
+            done < /tmp/regex_map
+
+            {
+                printf 'var CONFIG = {"exact": [%s], "regex": [%s], "pool": [%s, %s], "ttl": %s};\n' \
+                    "$$EXACT_JSON" "$$REGEX_JSON" "$$DYN_START" "$$DYN_END" "$$DYN_TTL"
+                cat <<"EOF"
+        // Rewrites links to the mirrored domains in response bodies and headers, and assigns ports of the
+        // dynamic pool to the hosts matched by regex entries of ADDITIONAL_DOMAINS.
+        //
+        // CONFIG (above):
+        //   exact: [{scheme, host, port, mport}]  TARGET_DOMAIN (mirror port 80) and exact ADDITIONAL_DOMAINS
+        //   regex: [{scheme, source}]             regex entries of ADDITIONAL_DOMAINS
+        //   pool: [first, last], ttl: seconds     DYNAMIC_PORTS_START/END, DYNAMIC_PORT_TTL
+        //
+        // Shared dict mirror_ports (saved to the proxy-state volume):
+        //   o:<port>      upstream ("scheme://host:port") the pool port is assigned to
+        //   t:<port>      last use of the port, ms: a request to it or a response mentioning its host
+        //   h:<upstream>  pool port the upstream has, or last had
+        //   n:<first>     number of pool ports handed out at least once (they are handed out in order)
+        //   lock          held while ports are being assigned
+        // A port is free when nothing is assigned to it or it was not used for longer than the TTL.
+
+        var TTL_MS = CONFIG.ttl * 1000;
+        var FIRST = CONFIG.pool[0];
+        var LAST = CONFIG.pool[1];
+        var MAX_BODY = 16 * 1024 * 1024;
+        var CHUNK = 16384;
+        var END_ANCHOR = "\u0024";
+
+        // passed through unchanged and unbuffered
+        var PASSTHROUGH = /^\s*(?:image\/(?!svg\+xml)|audio\/|video\/|font\/|text\/event-stream|application\/(?:octet-stream|zip|gzip|x-gzip|x-tar|x-bzip2|x-xz|x-7z-compressed|x-rar-compressed|zstd|pdf|wasm|font-woff2?|vnd\.ms-fontobject|x-font-[a-z0-9-]+)(?![\w.+-]))/i;
+
+        function defaultPort(scheme) {
+            return scheme === "https" ? 443 : 80;
+        }
+
+        function escapeRegExp(s) {
+            return s.replace(/[^A-Za-z0-9]/g, function (c) { return "\\" + c; });
+        }
+
+        var EXACT = {};
+        CONFIG.exact.forEach(function (e) {
+            var host = e.host.toLowerCase();
+            (EXACT[host] = EXACT[host] || []).push(e);
+        });
+        var REGEXES = CONFIG.regex.map(function (e) {
+            return {scheme: e.scheme, re: new RegExp("^(?:" + e.source + ")" + END_ANCHOR, "i")};
+        });
+        var EXACT_HOSTS = Object.keys(EXACT).sort(function (a, b) { return b.length - a.length; }).map(escapeRegExp).join("|");
+
+        // A link to a mirrored host: 1 scheme, 2 "//" (or "\/\/" in JSON), then 3 an exact domain (found anywhere,
+        // like sub_filter did) or 4 any host name after "//", a quote or "/" (checked against the regex entries),
+        // 5 port. The host must be a whole name: neither x.site.test nor site.test.evil is site.test. The host name
+        // is taken as a whole by a lookahead and a back reference, so that scanning stays linear.
+        var LINK = new RegExp(
+            "(?:(https?:)?(//|\\\\/\\\\/))?(?<![A-Za-z0-9_.-])" +
+            "(?:(" + EXACT_HOSTS + ")|(?<=[\"'/])(?=([A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)+))\\4)" +
+            "(?::([0-9]{1,5}))?(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-])",
+            "gi"
+        );
+        // Characters no link contains: bodies are scanned in pieces cut before them, as njs regex matching slows
+        // down quadratically with the number of matches in one long string.
+        var CUT = /[^A-Za-z0-9_.:\/\\-]/g;
+
+        // per request (njs runs every request in its own VM)
+        var request = null;
+
+        function context(r) {
+            if (request === null) {
+                request = {r: r, host: r.variables.host, ports: {}, filter: false, passthrough: false, chunks: [], size: 0};
+            }
+            return request;
+        }
+
+        // --- the dynamic pool ---
+
+        function owner(d, port) {
+            return d.get("o:" + port);
+        }
+
+        function lastUse(d, port) {
+            return Number(d.get("t:" + port) || 0);
+        }
+
+        function alive(d, port, now) {
+            return !!owner(d, port) && now - lastUse(d, port) <= TTL_MS;
+        }
+
+        function inPool(port) {
+            return port >= FIRST && port <= LAST;
+        }
+
+        // the port assigned to `upstream` now, marked as used
+        function assigned(d, upstream, now) {
+            var port = Number(d.get("h:" + upstream) || 0);
+            if (!inPool(port) || owner(d, port) !== upstream || now - lastUse(d, port) > TTL_MS) {
+                return null;
+            }
+            d.set("t:" + port, String(now));
+            return port;
+        }
+
+        function claim(d, port, upstream, now) {
+            var previous = owner(d, port);
+            if (previous && previous !== upstream && d.get("h:" + previous) === String(port)) {
+                d.delete("h:" + previous);
+            }
+            d.set("o:" + port, upstream);
+            d.set("t:" + port, String(now));
+            d.set("h:" + upstream, String(port));
+            return port;
+        }
+
+        function lock(d) {
+            for (var i = 0; i < 200000; i++) {
+                if (d.add("lock", String(Date.now()))) {
+                    return true;
+                }
+                // left behind by a worker that died holding it (or saved to the state file)
+                if (i % 1000 === 999 && Date.now() - Number(d.get("lock") || 0) > 2000) {
+                    d.delete("lock");
+                }
+            }
+            return false;
+        }
+
+        function assign(d, upstream, now) {
+            if (!lock(d)) {
+                return null;
+            }
+            try {
+                var port = assigned(d, upstream, now);
+                if (port !== null) {
+                    return port;
+                }
+                // a host that shows up again gets its previous port back if it is free
+                var previous = Number(d.get("h:" + upstream) || 0);
+                if (inPool(previous) && !alive(d, previous, now)) {
+                    return claim(d, previous, upstream, now);
+                }
+                // then ports never handed out, in order
+                var counter = "n:" + FIRST, handed = Number(d.get(counter) || 0);
+                while (handed <= LAST - FIRST) {
+                    var fresh = FIRST + handed;
+                    handed++;
+                    d.set(counter, String(handed));
+                    if (!owner(d, fresh)) {
+                        return claim(d, fresh, upstream, now);
+                    }
+                }
+                // then released ports, the one released longest ago first
+                var best = null, bestRelease = 0;
+                for (var p = FIRST; p <= LAST; p++) {
+                    var release = 0;
+                    if (owner(d, p)) {
+                        var used = lastUse(d, p);
+                        if (now - used <= TTL_MS) {
+                            continue;
+                        }
+                        release = used + TTL_MS;
+                    }
+                    if (best === null || release < bestRelease) {
+                        best = p;
+                        bestRelease = release;
+                    }
+                }
+                return best === null ? null : claim(d, best, upstream, now);
+            } finally {
+                d.delete("lock");
+            }
+        }
+
+        function dynamicPort(c, upstream) {
+            if (!(upstream in c.ports)) {
+                var d = ngx.shared.mirror_ports, now = Date.now();
+                var port = assigned(d, upstream, now);
+                c.ports[upstream] = port !== null ? port : assign(d, upstream, now);
+                if (c.ports[upstream] === null) {
+                    c.r.warn("mirror: the dynamic port pool " + FIRST + "-" + LAST + " is exhausted, " + upstream + " is left as is");
+                }
+            }
+            return c.ports[upstream];
+        }
+
+        // --- rewriting ---
+
+        function mirrorPort(c, host, port) {
+            var i, exact = EXACT[host];
+            if (exact) {
+                for (i = 0; i < exact.length; i++) {
+                    if (port ? exact[i].port === port : exact[i].port === defaultPort(exact[i].scheme)) {
+                        return exact[i].mport;
+                    }
+                }
+                if (!port) {
+                    return exact[0].mport;
+                }
+            }
+            for (i = 0; i < REGEXES.length; i++) {
+                if (REGEXES[i].re.test(host)) {
+                    var scheme = REGEXES[i].scheme;
+                    return dynamicPort(c, scheme + "://" + host + ":" + (port || defaultPort(scheme)));
+                }
+            }
+            return null;
+        }
+
+        function replacement(c, m) {
+            var port = m[5] ? Number(m[5]) : 0;
+            if (port > 65535) {
+                return null;
+            }
+            var mport = mirrorPort(c, (m[3] || m[4]).toLowerCase(), port);
+            if (mport === null) {
+                return null;
+            }
+            if (m[2]) {
+                return (m[1] ? "http:" : "") + m[2] + c.host + (mport === 80 ? "" : ":" + mport);
+            }
+            return c.host + ":" + mport;
+        }
+
+        // calls onPiece(piece, offset, [[start, end, replacement], ...]) for consecutive pieces of s
+        function scan(s, c, onPiece) {
+            var pos = 0, len = s.length;
+            while (pos < len) {
+                var end = pos + CHUNK;
+                if (end >= len) {
+                    end = len;
+                } else {
+                    var limit = Math.min(len, pos + 4 * CHUNK);
+                    CUT.lastIndex = end;
+                    var cut = CUT.exec(s);
+                    end = cut === null || cut.index > limit ? limit : cut.index;
+                }
+                var piece = s.slice(pos, end), edits = [], m;
+                LINK.lastIndex = 0;
+                while ((m = LINK.exec(piece)) !== null) {
+                    var rep = replacement(c, m);
+                    if (rep !== null && rep !== m[0]) {
+                        edits.push([m.index, m.index + m[0].length, rep]);
+                    }
+                }
+                onPiece(piece, pos, edits);
+                pos = end;
+            }
+        }
+
+        function rewriteString(c, s) {
+            var out = [], changed = false;
+            scan(s, c, function (piece, offset, edits) {
+                var last = 0;
+                edits.forEach(function (e) {
+                    out.push(piece.slice(last, e[0]), e[2]);
+                    last = e[1];
+                });
+                out.push(last ? piece.slice(last) : piece);
+                changed = changed || edits.length > 0;
+            });
+            return changed ? out.join("") : s;
+        }
+
+        function rewriteBuffer(c, buf) {
+            var text = null;
+            try {
+                text = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true}).decode(buf);
+            } catch (e) {
+                text = null;
+            }
+            if (text !== null) {
+                var rewritten = rewriteString(c, text);
+                return rewritten === text ? buf : Buffer.from(rewritten);
+            }
+            // not UTF-8 (a legacy 8-bit charset): find the links in an ASCII copy, replace them in the original bytes
+            var masked = Buffer.from(buf);
+            for (var i = 0; i < masked.length; i++) {
+                if (masked[i] > 0x7f) {
+                    masked[i] = 0x3f;
+                }
+            }
+            var parts = [], last = 0;
+            scan(masked.toString(), c, function (piece, offset, edits) {
+                edits.forEach(function (e) {
+                    parts.push(buf.slice(last, offset + e[0]), Buffer.from(e[2]));
+                    last = offset + e[1];
+                });
+            });
+            if (!parts.length) {
+                return buf;
+            }
+            parts.push(buf.slice(last));
+            return Buffer.concat(parts);
+        }
+
+        function capMaxAge(value) {
+            return value.replace(/(^|[\s,])(max-age|s-maxage)(\s*=\s*)("?)([0-9]+)/gi, function (all, sep, name, eq, quote, n) {
+                return sep + name + eq + quote + Math.min(Number(n), CONFIG.ttl);
+            });
+        }
+
+        // --- handlers ---
+
+        function headers(r) {
+            var c = context(r);
+            try {
+                ["Location", "Refresh", "Content-Location"].forEach(function (name) {
+                    var value = r.headersOut[name];
+                    if (value) {
+                        r.headersOut[name] = rewriteString(c, value);
+                    }
+                });
+            } catch (e) {
+                r.error("mirror: rewriting headers failed: " + e);
+            }
+            var type = r.headersOut["Content-Type"] || "", encoding = (r.headersOut["Content-Encoding"] || "").toLowerCase();
+            c.filter = !PASSTHROUGH.test(type) && (encoding === "" || encoding === "identity");
+            if (!c.filter) {
+                return;
+            }
+            // the length changes; responses pointing to pool ports must not outlive their assignments in browsers
+            delete r.headersOut["Content-Length"];
+            var cacheControl = r.headersOut["Cache-Control"];
+            if (cacheControl) {
+                r.headersOut["Cache-Control"] = capMaxAge(cacheControl);
+            }
+        }
+
+        function body(r, data, flags) {
+            var c = context(r);
+            if (!c.filter || c.passthrough) {
+                r.sendBuffer(data, flags);
+                return;
+            }
+            c.chunks.push(data);
+            c.size += data.length;
+            if (c.size > MAX_BODY) {
+                // too large to buffer: passed through as it is
+                c.passthrough = true;
+                var chunks = c.chunks;
+                c.chunks = [];
+                chunks.forEach(function (chunk, i) {
+                    r.sendBuffer(chunk, {last: flags.last && i === chunks.length - 1});
+                });
+                return;
+            }
+            if (!flags.last) {
+                return;
+            }
+            var buf = Buffer.concat(c.chunks), out = buf;
+            c.chunks = [];
+            try {
+                out = rewriteBuffer(c, buf);
+            } catch (e) {
+                r.error("mirror: rewriting the body failed: " + e);
+            }
+            r.sendBuffer(out, flags);
+        }
+
+        // dyn_upstream (the nginx variable) of a pool port: "scheme://host:port", or "" if no host is assigned to it
+        function upstream(r) {
+            try {
+                var d = ngx.shared.mirror_ports, port = Number(r.variables.server_port), now = Date.now();
+                if (!alive(d, port, now)) {
+                    return "";
+                }
+                d.set("t:" + port, String(now));
+                return owner(d, port);
+            } catch (e) {
+                r.error("mirror: " + e);
+                return "";
+            }
+        }
+
+        export default {headers, body, upstream};
+        EOF
+            } > $$MIRROR_JS
+
+            NOFILE_NOW=$$(ulimit -n)
+            if [ "$$NOFILE_NOW" != "unlimited" ] && [ "$$NOFILE_NOW" -lt "$$NOFILE" ]; then
+                ulimit -n "$$NOFILE" 2>/dev/null || echo "Warning: cannot raise the open files limit to $$NOFILE (hard limit $$(ulimit -Hn)); if nginx fails to listen on the dynamic port pool, narrow it (DYNAMIC_PORTS_START/END)." >&2
+            fi
+        fi
+
+        echo "=== Generated Nginx Config ==="
+        cat $$CONF
+        [ "$$DYNAMIC" = 1 ] && cat $$MIRROR_CONF
+
+        exec nginx -g "daemon off;"
     restart: unless-stopped
     depends_on:
       - yggdrasil
+
+volumes:
+  proxy-state:
