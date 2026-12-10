@@ -1,7 +1,8 @@
 # Test-only overrides, merged on top of docker-compose.yml by tests/e2e.py.
 #
 # - A mock origin (tests/origin/server.py) stands in for the clearnet sites:
-#   site.test, api.test and cdn.test are its network aliases.
+#   site.test, api.test, cdn.test and the hosts matched by the regex entries of
+#   the `dynamic` scenario (*.dyn.test, *.cdn2.test) are its network aliases.
 # - The mirror's Yggdrasil node can peer with a node started on the test host,
 #   reachable as host.docker.internal (YGG_PEERS).
 
@@ -18,8 +19,20 @@ services:
           - site.test
           - api.test
           - cdn.test
+          - a.dyn.test
+          - b.dyn.test
+          - c.dyn.test
+          - d.dyn.test
+          - e.dyn.test
+          - upper.dyn.test
+          - pinned.dyn.test
+          - img.dyn.test
+          - js.dyn.test
+          - data.dyn.test
+          - s1.cdn2.test
+          - cdn2.test
     healthcheck:
-      test: ["CMD", "python", "-c", "import socket; [socket.create_connection(('127.0.0.1', p), 1).close() for p in (443, 8443, 8080)]"]
+      test: ["CMD", "python", "-c", "import socket; [socket.create_connection(('127.0.0.1', p), 1).close() for p in (443, 8443, 8080, 80)]"]
       interval: 1s
       retries: 60
 

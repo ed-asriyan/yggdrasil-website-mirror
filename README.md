@@ -55,6 +55,7 @@ ADDITIONAL_DOMAINS="https://api.asriyan.me https://~[a-z0-9-]+\.cdn2go\.net http
 - The port is not part of the regex: a matched host is mirrored with the port from the URL it was found in, or with the default port of the entry's scheme.
 - The entry's scheme is the one used to connect to the matched hosts; links to them are rewritten whether they use `http://` or `https://`, as for exact entries.
 - Exact entries win: a host listed exactly keeps its fixed port even if a regex matches it too. `TARGET_DOMAIN` is always exact.
+- The proxy refuses to start if a regex is empty, `DYNAMIC_PORTS_START`/`DYNAMIC_PORTS_END` is not a port number (1–65535), the start is greater than the end, the pool overlaps port 80 or the fixed ports, or `DYNAMIC_PORT_TTL` is not a positive number of seconds.
 
 How it works:
 
@@ -71,14 +72,15 @@ Trade-offs:
 - Every pool port is a listening socket inside the container, about 4 KB of kernel memory each (~4 MB for the default 1024 ports). The ports live in the container's own network namespace, so mirrors running side by side on one machine don't conflict, and nothing is exposed on the host. Keep the pool clear of port 80 and of the fixed ports (81, 82, ...), and preferably out of the Linux ephemeral port range (`32768`–`60999` by default) used for outgoing connections.
 
 ## 🧪 Tests
-End-to-end tests ([`tests/e2e.py`](tests/e2e.py), run by the [e2e workflow](.github/workflows/e2e.yml) on every push and pull request) bring up `docker-compose.yml` against a mock origin ([`tests/origin/server.py`](tests/origin/server.py), serving `site.test`, `api.test:8443` and `cdn.test:8080`):
+End-to-end tests ([`tests/e2e.py`](tests/e2e.py), run by the [e2e workflow](.github/workflows/e2e.yml) on every push and pull request) bring up `docker-compose.yml` against a mock origin ([`tests/origin/server.py`](tests/origin/server.py), serving `site.test`, `api.test:8443`, `cdn.test:8080` and the hosts matched by the regex entries of the `dynamic` scenario):
 
 - **`mirror`**: the mirror peers with a Yggdrasil node started on the test host, and every request goes over Yggdrasil, as a visitor's would. Checks routing (Host, SNI) of every domain, link rewriting, redirects, caching (per domain and cookie, no caching of `Set-Cookie` responses), cookie rewriting (`Domain`, `Secure`, `SameSite`), large upstream headers, the page in headless Chromium (every resource loads through the mirror) and the `YGG_NODE_NAME` published in NodeInfo.
-- **`config`**: missing required variables, domains without a scheme, and the generated Yggdrasil and Nginx configs of a minimal setup.
+- **`dynamic`**: regex entries of `ADDITIONAL_DOMAINS`, over Yggdrasil as in `mirror`, on three deployments (default pool and TTL; a two-port pool; a two-port pool with a 10-second TTL). Checks the rewriting of matched hosts in every form (and of nothing else, as the regex is anchored) to pool ports that reach them, exact entries winning over regexes, redirects, one port per host for every visitor and under concurrent first requests, cache HITs, `Cache-Control` capped at the TTL, binary bodies and server-sent events passed through (events unbuffered), the page in headless Chromium, assignments surviving a recreated proxy container, `404` on unassigned pool ports, pool exhaustion, and the release and reuse of ports after the TTL.
+- **`config`**: missing required variables, domains without a scheme, invalid dynamic pool settings, the generated Yggdrasil and Nginx configs of a minimal setup, and the ports Nginx listens on with regex entries.
 
-Run locally (needs Docker, [`yggdrasil`/`yggdrasilctl`](https://github.com/yggdrasil-network/yggdrasil-go/releases), `openssl`; for `mirror` also root or passwordless sudo, IPv6 and Playwright):
+Run locally (needs Docker, [`yggdrasil`/`yggdrasilctl`](https://github.com/yggdrasil-network/yggdrasil-go/releases), `openssl`; for `mirror` and `dynamic` also root or passwordless sudo, IPv6 and Playwright):
 ```bash
 pip install -r tests/requirements.txt && python -m playwright install chromium
-python3 tests/e2e.py --scenario mirror   # or: --scenario config
+python3 tests/e2e.py --scenario mirror   # or: --scenario dynamic, --scenario config
 ```
 Logs of every container and a screenshot go to `--artifacts` (default: `<workdir>/artifacts`); `--keep` leaves the deployment running for debugging.
