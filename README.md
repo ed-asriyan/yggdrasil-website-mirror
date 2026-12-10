@@ -54,6 +54,7 @@ ADDITIONAL_DOMAINS="https://api.asriyan.me https://~[a-z0-9-]+\.cdn2go\.net http
 - The regex (JavaScript syntax) is matched against the **whole host name**, case-insensitively: it is anchored implicitly, so don't add `^`/`$` (`$` would also be interpolated by Compose in `.env` files). Entries are space-separated, so the regex can't contain spaces.
 - The port is not part of the regex: a matched host is mirrored with the port from the URL it was found in, or with the default port of the entry's scheme.
 - The entry's scheme is the one used to connect to the matched hosts; links to them are rewritten whether they use `http://` or `https://`, as for exact entries.
+- A host is checked against the regexes where it looks like a link: after `//` (`\/\/` in JSON), a quote or `/`, e.g. `https://a.example.com/x`, `//a.example.com`, `"a.example.com:8443"`. A bare host in plain text (`see a.example.com`) is left as it is.
 - Exact entries win: a host listed exactly keeps its fixed port even if a regex matches it too. `TARGET_DOMAIN` is always exact.
 - The proxy refuses to start if a regex is empty, `DYNAMIC_PORTS_START`/`DYNAMIC_PORTS_END` is not a port number (1–65535), the start is greater than the end, the pool overlaps port 80 or the fixed ports, or `DYNAMIC_PORT_TTL` is not a positive number of seconds.
 
@@ -67,7 +68,7 @@ How it works:
 
 Trade-offs:
 
-- With at least one regex entry, responses are rewritten by an [njs](https://nginx.org/en/docs/njs/) script instead of Nginx `sub_filter`, and each response is **buffered in full** before it is rewritten and sent: large text responses reach the browser later and take memory while being processed. Media and binary responses (images other than SVG, audio, video, fonts, archives, PDF, WebAssembly, `application/octet-stream`) and server-sent events (`text/event-stream`) are passed through unchanged and unbuffered. Without regex entries nothing changes.
+- With at least one regex entry, responses are rewritten by an [njs](https://nginx.org/en/docs/njs/) script instead of Nginx `sub_filter`, and each response is **buffered in full** before it is rewritten and sent: large text responses reach the browser later and take memory while being processed. Media and binary responses (images other than SVG, audio, video, fonts, archives, PDF, WebAssembly, `application/octet-stream`) and server-sent events (`text/event-stream`) are passed through unchanged and unbuffered, and bodies larger than 16 MB are sent as they are, unrewritten. Without regex entries nothing changes.
 - A browser origin is scheme + host + **port**: when a released port is given to another host, that host inherits the browser-side storage (localStorage, IndexedDB, Service Workers) the previous one left in browsers that visited it. Keep `DYNAMIC_PORT_TTL` well above how long visitors keep pages open.
 - Every pool port is a listening socket inside the container, about 4 KB of kernel memory each (~4 MB for the default 1024 ports). The ports live in the container's own network namespace, so mirrors running side by side on one machine don't conflict, and nothing is exposed on the host. Keep the pool clear of port 80 and of the fixed ports (81, 82, ...), and preferably out of the Linux ephemeral port range (`32768`–`60999` by default) used for outgoing connections.
 

@@ -781,7 +781,8 @@ def check_dynamic_passthrough(m: Mirror) -> str:
         r = m.body(text, type=content_type)
         expect(r.body == text, f"{content_type}: body changed to {r.body!r}")
     r = m.body(text, type="image/svg+xml")
-    expect(LEAK_RE.search(r.body) is None and "dyn.test" not in r.body, f"image/svg+xml not rewritten: {r.body!r}")
+    # (the bare a.dyn.test at the end is plain text, not a link: left as is)
+    expect(LEAK_RE.search(r.body) is None and "//a.dyn.test" not in r.body, f"image/svg+xml not rewritten: {r.body!r}")
     return f"{len(DYN_PASSTHROUGH_TYPES)} types unchanged, SVG rewritten"
 
 
