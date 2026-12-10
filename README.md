@@ -29,17 +29,46 @@ docker compose -p my-website -f <(curl -fsSL https://raw.githubusercontent.com/e
 | `TARGET_DOMAIN` | Yes | The clearnet domain to proxy to. Must include the scheme (e.g., `https://asriyan.me` or `http://example.com:8080`). |
 | `YGG_PEERS` | Yes | A space-separated list of Yggdrasil peers. *Find active public peers at [Yggdrasil Public Peers](https://publicpeers.neilalexander.dev).* |
 | `YGG_NODE_NAME` | No | Human-readable node name, published in the Yggdrasil [NodeInfo](https://yggdrasil-network.github.io/configurationref.html) (`name` key). Network maps and crawlers show it instead of just the public key/IPv6. Not set by default. |
-| `ADDITIONAL_DOMAINS` | No | A space-separated list of additional domains to proxy to (e.g., API endpoints, CDN domains, auth servers) required by the main site. Each entry **must include the scheme** (`http://` or `https://`) and can optionally specify a port (e.g., `https://api.asriyan.me` or `http://xftp.example.com:8080`). |
+| `ADDITIONAL_DOMAINS` | No | A space-separated list of additional domains to proxy to (e.g., API endpoints, CDN domains, auth servers) required by the main site. Each entry **must include the scheme** (`http://` or `https://`) and is either an exact domain, optionally with a port (e.g., `https://api.asriyan.me` or `http://xftp.example.com:8080`), or a regular expression matching a whole family of hosts, written as `~` followed by the regex in place of the host (e.g., `https://~[a-z0-9-]+\.cdn2go\.net`). See [Dynamic domains (regex)](#-dynamic-domains-regex). |
+| `DYNAMIC_PORTS_START` | No | First port of the pool that hosts matched by regex entries of `ADDITIONAL_DOMAINS` get their ports from. Default: `10000`. |
+| `DYNAMIC_PORTS_END` | No | Last port (inclusive) of that pool. Default: `11023` (1024 ports). |
+| `DYNAMIC_PORT_TTL` | No | Seconds after which an unused dynamic port is released and can be given to another host. Default: `2592000` (30 days). |
 
 *Also you can replace `my-website` with your preferred project name. It will be used as the container name prefix.*
 
-Each mirrored domain gets its own listening port (`TARGET_DOMAIN` on 80, each `ADDITIONAL_DOMAINS` entry on 81, 82, ...). Responses are cached by Nginx (`proxy_cache`, 100MB, entries expire after 10 minutes) to reduce load and request rate on the origin servers. Nginx also rewrites occurrences of the real domain (with or without scheme, including bare `"host"`/`"host:port"` strings found in API/JSON responses) to point back to the mirror, and does the same for redirects (`Location` headers) to any of the mirrored domains, so clients don't leak or connect directly to the original clearnet addresses. Cookies set by the origins are made usable on the plain-http mirror: their `Domain` is rewritten to the mirror host, the `Secure` flag is dropped and `SameSite` is set to `Lax` (otherwise browsers silently discard them and logins don't stick).
+Each mirrored domain gets its own listening port (`TARGET_DOMAIN` on 80, each exact `ADDITIONAL_DOMAINS` entry on 81, 82, ..., hosts matched by regex entries on ports from the dynamic pool). Responses are cached by Nginx (`proxy_cache`, 100MB, entries expire after 10 minutes) to reduce load and request rate on the origin servers. Nginx also rewrites occurrences of the real domain (with or without scheme, including bare `"host"`/`"host:port"` strings found in API/JSON responses) to point back to the mirror, and does the same for redirects (`Location` headers) to any of the mirrored domains, so clients don't leak or connect directly to the original clearnet addresses. Cookies set by the origins are made usable on the plain-http mirror: their `Domain` is rewritten to the mirror host, the `Secure` flag is dropped and `SameSite` is set to `Lax` (otherwise browsers silently discard them and logins don't stick).
 
 ### 3. Register in Alfis DNS (optional)
 1. Open your [Alfis GUI](https://alfis.name).
 2. Mine a new key if you haven't done it before
 3. Register your target .ygg domain.
 4. Create an AAAA record pointing to the IPv6 address obtained in Step 1.
+
+## 🔀 Dynamic domains (regex)
+Some sites load resources from hosts that can't be listed in advance: per-region or per-shard CDN subdomains, per-user subdomains and so on. For them, put a regex entry into `ADDITIONAL_DOMAINS` (`~` followed by the regex in place of the host):
+
+```bash
+ADDITIONAL_DOMAINS="https://api.asriyan.me https://~[a-z0-9-]+\.cdn2go\.net http://~(.+\.)?static\.example\.com"
+```
+
+- The regex (JavaScript syntax) is matched against the **whole host name**, case-insensitively: it is anchored implicitly, so don't add `^`/`$` (`$` would also be interpolated by Compose in `.env` files). Entries are space-separated, so the regex can't contain spaces.
+- The port is not part of the regex: a matched host is mirrored with the port from the URL it was found in, or with the default port of the entry's scheme.
+- The entry's scheme is the one used to connect to the matched hosts; links to them are rewritten whether they use `http://` or `https://`, as for exact entries.
+- Exact entries win: a host listed exactly keeps its fixed port even if a regex matches it too. `TARGET_DOMAIN` is always exact.
+
+How it works:
+
+- A matched host gets a free port from the pool (`DYNAMIC_PORTS_START`–`DYNAMIC_PORTS_END`) the first time a response going through the mirror mentions it, in the body or in a `Location` redirect. The mention is rewritten to `http://<mirror>:<port>`, the same way as for exact domains, and requests to that port are proxied to the host. A request to a pool port with no host assigned returns `404`.
+- Assignments are global (every visitor gets the same host on the same port) and are stored in the `proxy-state` volume, so they survive restarts. `docker compose down -v` resets them.
+- A port is released after `DYNAMIC_PORT_TTL` seconds without use. Use is a request to the port or a response mentioning its host, including responses served from the Nginx cache. A host that shows up again gets its previous port back if that port is still free; otherwise released ports are reused, the one released longest ago first.
+- Responses that get rewritten have their `Cache-Control` `max-age` capped at `DYNAMIC_PORT_TTL`, so browsers don't keep pages pointing to released ports.
+- When the pool is exhausted, newly seen hosts are left as they are (the browser would load them from the clearnet directly) and a warning is logged. Widen the pool if that happens.
+
+Trade-offs:
+
+- With at least one regex entry, responses are rewritten by an [njs](https://nginx.org/en/docs/njs/) script instead of Nginx `sub_filter`, and each response is **buffered in full** before it is rewritten and sent: large text responses reach the browser later and take memory while being processed. Media and binary responses (images other than SVG, audio, video, fonts, archives, PDF, WebAssembly, `application/octet-stream`) and server-sent events (`text/event-stream`) are passed through unchanged and unbuffered. Without regex entries nothing changes.
+- A browser origin is scheme + host + **port**: when a released port is given to another host, that host inherits the browser-side storage (localStorage, IndexedDB, Service Workers) the previous one left in browsers that visited it. Keep `DYNAMIC_PORT_TTL` well above how long visitors keep pages open.
+- Every pool port is a listening socket inside the container, about 4 KB of kernel memory each (~4 MB for the default 1024 ports). The ports live in the container's own network namespace, so mirrors running side by side on one machine don't conflict, and nothing is exposed on the host. Keep the pool clear of port 80 and of the fixed ports (81, 82, ...), and preferably out of the Linux ephemeral port range (`32768`–`60999` by default) used for outgoing connections.
 
 ## 🧪 Tests
 End-to-end tests ([`tests/e2e.py`](tests/e2e.py), run by the [e2e workflow](.github/workflows/e2e.yml) on every push and pull request) bring up `docker-compose.yml` against a mock origin ([`tests/origin/server.py`](tests/origin/server.py), serving `site.test`, `api.test:8443` and `cdn.test:8080`):
